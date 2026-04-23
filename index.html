@@ -1,0 +1,655 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Bobo's Fishing Pond</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; touch-action: manipulation; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #87CEEB; font-family: 'Comic Sans MS', 'Chalkboard SE', sans-serif; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #muteBtn { position: absolute; top: 10px; right: 10px; width: 50px; height: 50px; border: none; border-radius: 50%; background: #FFD700; font-size: 24px; cursor: pointer; z-index: 10; box-shadow: 0 3px 6px rgba(0,0,0,0.3); }
+</style>
+</head>
+<body>
+<button id="muteBtn" aria-label="Mute">🔊</button>
+<canvas id="gameCanvas"></canvas>
+<script>
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+let W, H;
+function resize() { W = canvas.width = window.innerWidth; H = canvas.height = window.innerHeight; }
+window.addEventListener('resize', resize);
+resize();
+
+let audioCtx = null;
+let muted = false;
+function initAudio() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+function playTone(freq, type, duration, vol = 0.15, when = 0) {
+  if (muted || !audioCtx) return;
+  const t = audioCtx.currentTime + when;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, t);
+  gain.gain.setValueAtTime(vol, t);
+  gain.gain.exponentialRampToValueAtTime(0.001, t + duration);
+  osc.connect(gain);
+  gain.connect(audioCtx.destination);
+  osc.start(t);
+  osc.stop(t + duration);
+}
+function playSplash() {
+  if (muted || !audioCtx) return;
+  const t = audioCtx.currentTime;
+  const noise = audioCtx.createBufferSource();
+  const buffer = audioCtx.createBuffer(1, audioCtx.sampleRate * 0.3, audioCtx.sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (audioCtx.sampleRate * 0.1));
+  noise.buffer = buffer;
+  const gain = audioCtx.createGain();
+  gain.gain.setValueAtTime(0.2, t);
+  gain.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
+  noise.connect(gain);
+  gain.connect(audioCtx.destination);
+  noise.start(t);
+  noise.stop(t + 0.3);
+}
+function playChime() {
+  playTone(523, 'sine', 0.2, 0.2, 0);
+  playTone(659, 'sine', 0.2, 0.2, 0.1);
+  playTone(784, 'sine', 0.3, 0.2, 0.2);
+}
+function playBuzzer() {
+  playTone(200, 'sawtooth', 0.3, 0.1, 0);
+}
+function playReel() {
+  playTone(800, 'square', 0.05, 0.05, 0);
+  playTone(900, 'square', 0.05, 0.05, 0.06);
+}
+function speak(text) {
+  if ('speechSynthesis' in window) {
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.rate = 0.9;
+    utter.pitch = 1.3;
+    utter.volume = 1;
+    window.speechSynthesis.speak(utter);
+  }
+}
+
+const state = {
+  phase: 'intro', // intro, playing, gameover
+  fishCaught: 0,
+  targetFish: 5,
+  timeLeft: 90,
+  hook: { x: W * 0.5, y: 80, depth: 0, state: 'idle', targetX: null, fish: null },
+  fish: [],
+  junk: [],
+  particles: [],
+  lastTime: 0,
+  spawnTimer: 0,
+  gameOverTimer: 0,
+  ripples: []
+};
+
+function rand(a, b) { return Math.random() * (b - a) + a; }
+
+function spawnFish() {
+  const colors = ['#FF6B6B', '#FFD93D', '#6BCB77', '#4D96FF', '#FF9F45', '#C084FC'];
+  const size = rand(30, 50);
+  const y = rand(H * 0.45, H * 0.85);
+  const speed = rand(0.8, 2.2) * (Math.random() < 0.5 ? 1 : -1);
+  const x = speed > 0 ? -size : W + size;
+  state.fish.push({
+    x, y, size, speed, color: colors[Math.floor(Math.random() * colors.length)],
+    wiggle: rand(0, Math.PI * 2), caught: false, escapeTimer: 0
+  });
+}
+function spawnJunk() {
+  const y = rand(H * 0.5, H * 0.8);
+  const speed = rand(0.3, 0.8) * (Math.random() < 0.5 ? 1 : -1);
+  const x = speed > 0 ? -40 : W + 40;
+  state.junk.push({ x, y, speed, type: Math.random() < 0.5 ? 'boot' : 'tire', wiggle: rand(0, Math.PI * 2) });
+}
+function addParticles(x, y, color, count) {
+  for (let i = 0; i < count; i++) {
+    state.particles.push({
+      x, y,
+      vx: rand(-3, 3),
+      vy: rand(-4, -1),
+      life: 1,
+      color,
+      size: rand(3, 7)
+    });
+  }
+}
+
+function resetGame() {
+  state.phase = 'playing';
+  state.fishCaught = 0;
+  state.timeLeft = 90;
+  state.hook = { x: W * 0.5, y: 80, depth: 0, state: 'idle', targetX: null, fish: null };
+  state.fish = [];
+  state.junk = [];
+  state.particles = [];
+  state.spawnTimer = 0;
+  state.gameOverTimer = 0;
+  state.ripples = [];
+  for (let i = 0; i < 5; i++) spawnFish();
+}
+
+function endGame() {
+  state.phase = 'gameover';
+  state.gameOverTimer = 0;
+  speak("Good Game, Bobo!");
+}
+
+function update(dt) {
+  if (state.phase === 'intro') return;
+  if (state.phase === 'gameover') {
+    state.gameOverTimer += dt;
+    updateParticles(dt);
+    return;
+  }
+
+  state.timeLeft -= dt;
+  if (state.timeLeft <= 0) {
+    state.timeLeft = 0;
+    endGame();
+    return;
+  }
+  if (state.fishCaught >= state.targetFish) {
+    endGame();
+    return;
+  }
+
+  // Spawn
+  state.spawnTimer += dt;
+  if (state.spawnTimer > 1.5) {
+    state.spawnTimer = 0;
+    if (state.fish.length < 8) spawnFish();
+    if (state.junk.length < 2 && Math.random() < 0.4) spawnJunk();
+  }
+
+  // Update hook
+  const hook = state.hook;
+  if (hook.state === 'casting') {
+    hook.depth += 4;
+    const dx = hook.targetX - hook.x;
+    hook.x += dx * 0.03;
+    if (hook.depth >= H * 0.9) {
+      hook.depth = H * 0.9;
+      hook.state = 'waiting';
+    }
+    // Check collisions while casting
+    for (let f of state.fish) {
+      if (f.caught) continue;
+      const dxh = f.x - hook.x;
+      const dyh = f.y - (hook.y + hook.depth);
+      if (Math.hypot(dxh, dyh) < f.size * 0.7) {
+        f.caught = true;
+        hook.fish = f;
+        hook.state = 'reeling';
+        playReel();
+        break;
+      }
+    }
+    for (let j of state.junk) {
+      const dxh = j.x - hook.x;
+      const dyh = j.y - (hook.y + hook.depth);
+      if (Math.hypot(dxh, dyh) < 25) {
+        hook.state = 'reeling';
+        hook.fish = { color: '#555', size: 20, junk: true };
+        playBuzzer();
+        break;
+      }
+    }
+  } else if (hook.state === 'waiting') {
+    hook.x += (hook.targetX - hook.x) * 0.02;
+    for (let f of state.fish) {
+      if (f.caught) continue;
+      const dxh = f.x - hook.x;
+      const dyh = f.y - (hook.y + hook.depth);
+      if (Math.hypot(dxh, dyh) < f.size * 0.6) {
+        f.caught = true;
+        hook.fish = f;
+        hook.state = 'reeling';
+        playReel();
+        break;
+      }
+    }
+    for (let j of state.junk) {
+      const dxh = j.x - hook.x;
+      const dyh = j.y - (hook.y + hook.depth);
+      if (Math.hypot(dxh, dyh) < 25) {
+        hook.state = 'reeling';
+        hook.fish = { color: '#555', size: 20, junk: true };
+        playBuzzer();
+        break;
+      }
+    }
+  } else if (hook.state === 'reeling') {
+    hook.depth -= 5;
+    if (hook.fish && !hook.fish.junk) {
+      hook.fish.x = hook.x;
+      hook.fish.y = hook.y + hook.depth;
+    }
+    if (hook.depth <= 0) {
+      hook.depth = 0;
+      if (hook.fish && !hook.fish.junk) {
+        state.fishCaught++;
+        playChime();
+        addParticles(hook.x, hook.y, hook.fish.color, 12);
+        state.fish = state.fish.filter(f => f !== hook.fish);
+      } else if (hook.fish && hook.fish.junk) {
+        playBuzzer();
+        state.timeLeft = Math.max(0, state.timeLeft - 5);
+        addParticles(hook.x, hook.y, '#555', 8);
+      }
+      hook.fish = null;
+      hook.state = 'idle';
+    }
+  }
+
+  // Update fish
+  for (let f of state.fish) {
+    if (f.caught) continue;
+    f.x += f.speed;
+    f.wiggle += 0.15;
+    if (f.x < -80 || f.x > W + 80) {
+      f.x = f.speed > 0 ? -80 : W + 80;
+      f.y = rand(H * 0.45, H * 0.85);
+    }
+  }
+  // Update junk
+  for (let j of state.junk) {
+    j.x += j.speed;
+    j.wiggle += 0.1;
+    if (j.x < -60 || j.x > W + 60) {
+      j.x = j.speed > 0 ? -60 : W + 60;
+      j.y = rand(H * 0.5, H * 0.8);
+    }
+  }
+
+  updateParticles(dt);
+
+  // Update ripples
+  for (let r of state.ripples) {
+    r.radius += r.speed;
+    r.alpha -= 0.015;
+  }
+  state.ripples = state.ripples.filter(r => r.alpha > 0);
+}
+
+function updateParticles(dt) {
+  for (let p of state.particles) {
+    p.x += p.vx;
+    p.y += p.vy;
+    p.vy += 0.15;
+    p.life -= dt * 1.5;
+  }
+  state.particles = state.particles.filter(p => p.life > 0);
+}
+
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+
+  // Sky
+  const skyGrad = ctx.createLinearGradient(0, 0, 0, H * 0.4);
+  skyGrad.addColorStop(0, '#87CEEB');
+  skyGrad.addColorStop(1, '#B0E0E6');
+  ctx.fillStyle = skyGrad;
+  ctx.fillRect(0, 0, W, H * 0.4);
+
+  // Sun
+  ctx.beginPath();
+  ctx.arc(W * 0.85, H * 0.12, 40, 0, Math.PI * 2);
+  ctx.fillStyle = '#FFD700';
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(W * 0.85, H * 0.12, 50, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(255, 215, 0, 0.3)';
+  ctx.fill();
+
+  // Clouds
+  drawCloud(W * 0.2, H * 0.1, 1);
+  drawCloud(W * 0.6, H * 0.06, 0.8);
+
+  // Ground / dock
+  const groundY = H * 0.38;
+  ctx.fillStyle = '#8B5A2B';
+  ctx.fillRect(0, groundY, W, H - groundY);
+
+  // Dock planks
+  ctx.strokeStyle = '#6B4226';
+  ctx.lineWidth = 2;
+  for (let y = groundY; y < H; y += 20) {
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(W, y);
+    ctx.stroke();
+  }
+
+  // Water
+  const waterGrad = ctx.createLinearGradient(0, groundY + 20, 0, H);
+  waterGrad.addColorStop(0, '#40E0D0');
+  waterGrad.addColorStop(1, '#008B8B');
+  ctx.fillStyle = waterGrad;
+  ctx.fillRect(0, groundY + 20, W, H - groundY - 20);
+
+  // Water waves
+  ctx.strokeStyle = 'rgba(255,255,255,0.3)';
+  ctx.lineWidth = 2;
+  for (let i = 0; i < 5; i++) {
+    const wy = groundY + 40 + i * ((H - groundY - 40) / 5);
+    ctx.beginPath();
+    for (let x = 0; x <= W; x += 10) {
+      const yy = wy + Math.sin(x * 0.02 + Date.now() * 0.002 + i) * 5;
+      if (x === 0) ctx.moveTo(x, yy); else ctx.lineTo(x, yy);
+    }
+    ctx.stroke();
+  }
+
+  // Ripples
+  for (let r of state.ripples) {
+    ctx.beginPath();
+    ctx.arc(r.x, r.y, r.radius, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(255,255,255,${r.alpha})`;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+
+  // Lily pads
+  drawLilyPad(W * 0.2, H * 0.55, 30);
+  drawLilyPad(W * 0.75, H * 0.65, 25);
+  drawLilyPad(W * 0.45, H * 0.8, 35);
+
+  // Reeds
+  drawReeds(W * 0.05, H * 0.45);
+  drawReeds(W * 0.95, H * 0.5);
+
+  // Junk
+  for (let j of state.junk) {
+    ctx.save();
+    ctx.translate(j.x, j.y);
+    ctx.rotate(Math.sin(j.wiggle) * 0.1);
+    if (j.type === 'boot') {
+      ctx.fillStyle = '#8B4513';
+      ctx.fillRect(-10, -8, 20, 16);
+      ctx.fillRect(-8, -14, 16, 8);
+    } else {
+      ctx.fillStyle = '#333';
+      ctx.beginPath();
+      ctx.arc(0, 0, 14, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#555';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(0, 0, 8, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // Fish
+  for (let f of state.fish) {
+    if (f.caught) continue;
+    drawFish(f);
+  }
+
+  // Hook and line
+  const hook = state.hook;
+  if (hook.state !== 'idle') {
+    ctx.strokeStyle = '#DDD';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(hook.x, hook.y);
+    ctx.lineTo(hook.x, hook.y + hook.depth);
+    ctx.stroke();
+
+    // Hook
+    ctx.strokeStyle = '#999';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(hook.x, hook.y + hook.depth, 8, 0, Math.PI, false);
+    ctx.stroke();
+  }
+
+  // Fishing rod
+  ctx.strokeStyle = '#8B4513';
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.moveTo(20, H);
+  ctx.quadraticCurveTo(40, H * 0.5, hook.x, hook.y);
+  ctx.stroke();
+  // Rod handle
+  ctx.fillStyle = '#654321';
+  ctx.fillRect(10, H - 60, 20, 60);
+
+  // Particles
+  for (let p of state.particles) {
+    ctx.globalAlpha = Math.max(0, p.life);
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // HUD
+  ctx.fillStyle = '#FFF';
+  ctx.strokeStyle = '#333';
+  ctx.lineWidth = 3;
+  ctx.font = 'bold 24px Comic Sans MS, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.strokeText('🐟 ' + state.fishCaught + ' / ' + state.targetFish, 20, 40);
+  ctx.fillText('🐟 ' + state.fishCaught + ' / ' + state.targetFish, 20, 40);
+  ctx.textAlign = 'right';
+  ctx.strokeText('⏰ ' + Math.ceil(state.timeLeft), W - 20, 40);
+  ctx.fillText('⏰ ' + Math.ceil(state.timeLeft), W - 20, 40);
+
+  // Intro screen
+  if (state.phase === 'intro') {
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 48px Comic Sans MS, sans-serif';
+    ctx.fillStyle = '#FFD700';
+    ctx.strokeStyle = '#333';
+    ctx.lineWidth = 6;
+    ctx.strokeText("Bobo's Fishing Pond", W / 2, H * 0.35);
+    ctx.fillText("Bobo's Fishing Pond", W / 2, H * 0.35);
+    ctx.font = 'bold 28px Comic Sans MS, sans-serif';
+    ctx.fillStyle = '#FFF';
+    ctx.strokeText('Catch 5 fish before time runs out!', W / 2, H * 0.48);
+    ctx.fillText('Catch 5 fish before time runs out!', W / 2, H * 0.48);
+    ctx.strokeText('Click the water to cast your hook!', W / 2, H * 0.56);
+    ctx.fillText('Click the water to cast your hook!', W / 2, H * 0.56);
+
+    // Start button
+    const bw = 220, bh = 60;
+    const bx = W / 2 - bw / 2, by = H * 0.65;
+    ctx.fillStyle = '#FF6B6B';
+    ctx.beginPath();
+    ctx.roundRect(bx, by, bw, bh, 20);
+    ctx.fill();
+    ctx.strokeStyle = '#FFF';
+    ctx.lineWidth = 4;
+    ctx.stroke();
+    ctx.font = 'bold 32px Comic Sans MS, sans-serif';
+    ctx.fillStyle = '#FFF';
+    ctx.strokeText('Start Fishing! 🎣', W / 2, by + bh / 2 + 10);
+    ctx.fillText('Start Fishing! 🎣', W / 2, by + bh / 2 + 10);
+  }
+
+  // Game over screen
+  if (state.phase === 'gameover') {
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 52px Comic Sans MS, sans-serif';
+    ctx.fillStyle = '#FFD700';
+    ctx.strokeStyle = '#333';
+    ctx.lineWidth = 6;
+    const msg = state.fishCaught >= state.targetFish ? 'You Did It! 🎉' : 'Time\'s Up! ⏰';
+    ctx.strokeText(msg, W / 2, H * 0.35);
+    ctx.fillText(msg, W / 2, H * 0.35);
+    ctx.font = 'bold 36px Comic Sans MS, sans-serif';
+    ctx.fillStyle = '#FFF';
+    ctx.strokeText('Fish Caught: ' + state.fishCaught, W / 2, H * 0.48);
+    ctx.fillText('Fish Caught: ' + state.fishCaught, W / 2, H * 0.48);
+    ctx.font = 'bold 44px Comic Sans MS, sans-serif';
+    ctx.fillStyle = '#6BCB77';
+    ctx.strokeText('Good Game, Bobo!', W / 2, H * 0.6);
+    ctx.fillText('Good Game, Bobo!', W / 2, H * 0.6);
+
+    // Restart button
+    const bw = 240, bh = 60;
+    const bx = W / 2 - bw / 2, by = H * 0.7;
+    ctx.fillStyle = '#4D96FF';
+    ctx.beginPath();
+    ctx.roundRect(bx, by, bw, bh, 20);
+    ctx.fill();
+    ctx.strokeStyle = '#FFF';
+    ctx.lineWidth = 4;
+    ctx.stroke();
+    ctx.font = 'bold 30px Comic Sans MS, sans-serif';
+    ctx.fillStyle = '#FFF';
+    ctx.strokeText('Play Again 🔄', W / 2, by + bh / 2 + 10);
+    ctx.fillText('Play Again 🔄', W / 2, by + bh / 2 + 10);
+  }
+}
+
+function drawCloud(x, y, s) {
+  ctx.fillStyle = 'rgba(255,255,255,0.9)';
+  ctx.beginPath();
+  ctx.arc(x, y, 30 * s, 0, Math.PI * 2);
+  ctx.arc(x + 35 * s, y - 10 * s, 38 * s, 0, Math.PI * 2);
+  ctx.arc(x + 70 * s, y, 30 * s, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawLilyPad(x, y, r) {
+  ctx.fillStyle = '#32CD32';
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0.2, Math.PI * 2 - 0.2);
+  ctx.lineTo(x, y);
+  ctx.fill();
+  ctx.strokeStyle = '#228B22';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+}
+
+function drawReeds(x, y) {
+  ctx.strokeStyle = '#556B2F';
+  ctx.lineWidth = 3;
+  for (let i = 0; i < 4; i++) {
+    ctx.beginPath();
+    ctx.moveTo(x + i * 8, y + 40);
+    ctx.quadraticCurveTo(x + i * 8 + 5, y, x + i * 8 + 10, y - 30);
+    ctx.stroke();
+  }
+}
+
+function drawFish(f) {
+  ctx.save();
+  ctx.translate(f.x, f.y);
+  ctx.scale(f.speed < 0 ? -1 : 1, 1);
+  const wiggle = Math.sin(f.wiggle) * 5;
+
+  // Tail
+  ctx.fillStyle = f.color;
+  ctx.beginPath();
+  ctx.moveTo(-f.size * 0.7, 0);
+  ctx.lineTo(-f.size * 1.2, -f.size * 0.5 + wiggle);
+  ctx.lineTo(-f.size * 1.2, f.size * 0.5 + wiggle);
+  ctx.fill();
+
+  // Body
+  ctx.beginPath();
+  ctx.ellipse(0, 0, f.size * 0.8, f.size * 0.5, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Eye
+  ctx.fillStyle = '#FFF';
+  ctx.beginPath();
+  ctx.arc(f.size * 0.4, -f.size * 0.15, f.size * 0.18, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#000';
+  ctx.beginPath();
+  ctx.arc(f.size * 0.45, -f.size * 0.15, f.size * 0.08, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Fin
+  ctx.fillStyle = f.color;
+  ctx.globalAlpha = 0.7;
+  ctx.beginPath();
+  ctx.moveTo(0, -f.size * 0.3);
+  ctx.lineTo(-f.size * 0.3, -f.size * 0.8);
+  ctx.lineTo(f.size * 0.2, -f.size * 0.3);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+
+  ctx.restore();
+}
+
+// Input handling
+function handlePointer(x, y) {
+  initAudio();
+  if (state.phase === 'intro') {
+    const bw = 220, bh = 60;
+    const bx = W / 2 - bw / 2, by = H * 0.65;
+    if (x >= bx && x <= bx + bw && y >= by && y <= by + bh) {
+      resetGame();
+    }
+    return;
+  }
+  if (state.phase === 'gameover') {
+    const bw = 240, bh = 60;
+    const bx = W / 2 - bw / 2, by = H * 0.7;
+    if (x >= bx && x <= bx + bw && y >= by && y <= by + bh) {
+      resetGame();
+    }
+    return;
+  }
+  if (state.phase === 'playing') {
+    if (state.hook.state === 'idle') {
+      state.hook.targetX = Math.max(30, Math.min(W - 30, x));
+      state.hook.state = 'casting';
+      state.hook.depth = 0;
+      playSplash();
+      state.ripples.push({ x, y: H * 0.38 + 20, radius: 5, speed: 2, alpha: 0.8 });
+    } else if (state.hook.state === 'waiting') {
+      state.hook.state = 'reeling';
+      playReel();
+    }
+  }
+}
+
+canvas.addEventListener('mousedown', e => handlePointer(e.clientX, e.clientY));
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  for (let t of e.changedTouches) handlePointer(t.clientX, t.clientY);
+}, { passive: false });
+
+document.getElementById('muteBtn').addEventListener('click', () => {
+  muted = !muted;
+  document.getElementById('muteBtn').textContent = muted ? '🔇' : '🔊';
+});
+
+// Loop
+let last = performance.now();
+function loop(now) {
+  const dt = (now - last) / 1000;
+  last = now;
+  update(Math.min(dt, 0.05));
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
